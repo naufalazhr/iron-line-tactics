@@ -1,52 +1,60 @@
-// Keyboard and pointer input. Held keys give a steering direction; one-shot presses (start or
-// restart, pause) are queued as bit flags and taken once by the loop, so a press between two
-// frames is never lost and never counted twice.
+// Keyboard and pointer input for a turn-based game. Every press is queued as one small event and
+// taken once by the loop, so a key tap between frames is never lost. Arrow keys and WASD walk the
+// cursor one grid step; Enter confirms, Space waits, Escape cancels and R restarts the battle.
+export const INPUT_MOVE = 'move';
+export const INPUT_CONFIRM = 'confirm';
+export const INPUT_WAIT = 'wait';
+export const INPUT_CANCEL = 'cancel';
+export const INPUT_RESTART = 'restart';
+export const INPUT_POINTER = 'pointer';
+export const INPUT_HOVER = 'hover';
 
-export const ACTION_CONFIRM = 1;
-export const ACTION_PAUSE = 2;
-
-const LEFT = new Set(['ArrowLeft', 'KeyA']);
-const RIGHT = new Set(['ArrowRight', 'KeyD']);
-const CONFIRM = new Set(['Space', 'Enter']);
-const PAUSE = new Set(['KeyP', 'Escape']);
+const MOVES = {
+  ArrowUp: [0, -1],
+  KeyW: [0, -1],
+  ArrowDown: [0, 1],
+  KeyS: [0, 1],
+  ArrowLeft: [-1, 0],
+  KeyA: [-1, 0],
+  ArrowRight: [1, 0],
+  KeyD: [1, 0],
+};
 
 export function createInput(target) {
-  let left = false;
-  let right = false;
-  let actions = 0;
+  let presses = [];
 
   window.addEventListener('keydown', (event) => {
-    if (LEFT.has(event.code)) left = true;
-    else if (RIGHT.has(event.code)) right = true;
-    else if (CONFIRM.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_CONFIRM;
-    } else if (PAUSE.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_PAUSE;
-    } else return;
+    const move = MOVES[event.code];
+    if (move) {
+      presses.push({ type: INPUT_MOVE, dc: move[0], dr: move[1] });
+    } else if (event.code === 'Enter') {
+      if (!event.repeat) presses.push({ type: INPUT_CONFIRM });
+    } else if (event.code === 'Space') {
+      if (!event.repeat) presses.push({ type: INPUT_WAIT });
+    } else if (event.code === 'Escape') {
+      if (!event.repeat) presses.push({ type: INPUT_CANCEL });
+    } else if (event.code === 'KeyR') {
+      if (!event.repeat) presses.push({ type: INPUT_RESTART });
+    } else {
+      return;
+    }
     event.preventDefault();
   });
-  window.addEventListener('keyup', (event) => {
-    if (LEFT.has(event.code)) left = false;
-    else if (RIGHT.has(event.code)) right = false;
+
+  target.addEventListener('pointerdown', (event) => {
+    presses.push({ type: INPUT_POINTER, x: event.clientX, y: event.clientY });
+    event.preventDefault();
   });
-  // A key released while the tab is hidden never sends keyup: let go of everything on blur.
-  window.addEventListener('blur', () => {
-    left = false;
-    right = false;
-  });
-  target.addEventListener('pointerdown', () => {
-    actions |= ACTION_CONFIRM;
+
+  target.addEventListener('pointermove', (event) => {
+    presses.push({ type: INPUT_HOVER, x: event.clientX, y: event.clientY });
   });
 
   return {
-    /** -1 for left, 1 for right, 0 for neither or both. */
-    direction() {
-      return (right ? 1 : 0) - (left ? 1 : 0);
-    },
-    /** The one-shot presses since the last call, as ACTION_* flags. */
-    takeActions() {
-      const taken = actions;
-      actions = 0;
+    /** Every queued key or pointer event since the last call. */
+    take() {
+      const taken = presses;
+      presses = [];
       return taken;
     },
   };

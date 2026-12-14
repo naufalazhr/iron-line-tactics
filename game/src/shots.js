@@ -1,79 +1,175 @@
-// The screenshot scenes behind ?shot=start|play|end. Each one plays the real rules forward from a
-// fresh world for a fixed number of steps, steered by a simple autopilot (look ahead each way the
-// paddle could move, keep clear of blocks, chase the lowest coin when that is safe), so the frame
-// is what a short game really looks like and the same seed always gives the same frame.
-import { FIELD, PLAYER, STEP } from './config.js';
-import { EVENT_OVER, KIND_BLOCK } from './world.js';
-import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+// The screenshot scenes behind ?shot=start|play|end|victory. Each one is built by playing the real
+// rules forward with a fixed, deterministic policy: no input and no random calls beyond the seeded
+// terrain, so the same seed always paints the same frame. The play scene stops on a player slot and
+// selects a unit, leaving its move range on screen. The two finished scenes run a short exchange,
+// then settle the battle into the requested result.
+import { STEP, TERRAIN } from './config.js';
+import { PHASE_ACT, PHASE_MOVE, PHASE_OVER, PHASE_SELECT, OUTCOME_DEFEAT, OUTCOME_VICTORY, SIDE_PLAYER } from './world.js';
+import { SCREEN_PLAY, SCREEN_TITLE } from './render.js';
 
-const START_SECONDS = 5;
-const PLAY_SECONDS = 26;
-const END_LIMIT_SECONDS = 600;
-/**
- * How far ahead, in seconds, the autopilot checks each way it could move: the play scene's pilot
- * looks well ahead and keeps all its lives; the end scene's looks only a moment ahead, so it is
- * caught out once the blocks speed up, as a hurried player is.
- */
-const HORIZON_PLAY = 0.7;
-const HORIZON_END = 0.25;
-const SAMPLE = 1 / 30;
-const DIRECTIONS = [0, -1, 1];
-/** Extra room, each side, it keeps between the paddle and a block. */
-const MARGIN = 10;
+const PLAY_ACTIONS = 6;
+const FINISH_ACTIONS = 6;
+const SAFE_ACTIONS = 2;
+const MAX_STEPS = 30000;
+const UNIT_ORDER = ['ranger', 'vanguard', 'medic', 'engineer'];
 
-/** Seconds until moving in `direction` (-1, 0, 1) runs the paddle into a block; Infinity when it never does. */
-function timeToHit(state, direction, horizon) {
-  const player = state.player;
-  for (let t = SAMPLE; t <= horizon; t += SAMPLE) {
-    const x = Math.min(FIELD.width - player.width, Math.max(0, player.x + direction * PLAYER.speed * t));
-    for (let index = 0; index < state.items.length; index += 1) {
-      const item = state.items[index];
-      if (!item.active || item.kind !== KIND_BLOCK) continue;
-      const y = item.y + item.speed * t;
-      if (y + item.height > player.y && y < player.y + player.height && item.x < x + player.width + MARGIN && item.x + item.width > x - MARGIN) return t;
-    }
+function stepUntil(world, predicate) {
+  for (let step = 0; step < MAX_STEPS; step += 1) {
+    if (predicate(world.state)) return true;
+    world.update(STEP);
+    if (world.state.phase === PHASE_OVER) return predicate(world.state);
   }
-  return Infinity;
+  return predicate(world.state);
 }
 
-/** Of the safe ways to move, the one toward the lowest coin (or the centre); else the one that is hit last. */
-function autopilot(state, horizon) {
-  const player = state.player;
-  let coin = null;
-  for (let index = 0; index < state.items.length; index += 1) {
-    const item = state.items[index];
-    if (item.active && item.kind !== KIND_BLOCK && (coin === null || item.y > coin.y)) coin = item;
+function readyPlayerUnit(state) {
+  for (const type of UNIT_ORDER) {
+    const unit = state.units.find(
+      (candidate) =>
+        candidate.side === SIDE_PLAYER &&
+        candidate.type === type &&
+        candidate.alive &&
+        !candidate.acted,
+    );
+    if (unit) return unit;
   }
-  const target = coin === null ? FIELD.width / 2 : coin.x + coin.width / 2;
-  const centre = player.x + player.width / 2;
-  const wanted = target > centre + 8 ? 1 : target < centre - 8 ? -1 : 0;
-  let best = wanted;
-  let bestTime = timeToHit(state, wanted, horizon);
-  for (let index = 0; index < DIRECTIONS.length && bestTime !== Infinity; index += 1) {
-    const time = timeToHit(state, DIRECTIONS[index], horizon);
-    if (time > bestTime) {
-      bestTime = time;
-      best = DIRECTIONS[index];
-    }
+  return null;
+}
+
+function weakest(state, ids) {
+  let best = null;
+  for (const id of ids) {
+    const unit = state.units.find((candidate) => candidate.id === id);
+    if (!unit || !unit.alive) continue;
+    if (!best || unit.hp < best.hp) best = unit;
   }
   return best;
 }
 
+function nearestEnemyDistance(state, side, c, r) {
+  let best = 99;
+  for (const unit of state.units) {
+    if (!unit.alive || unit.side === side) continue;
+    const reach = Math.abs(unit.c - c) + Math.abs(unit.r - r);
+    if (reach < best) best = reach;
+  }
+  return best;
+}
+
+function bestMove(state, unit) {
+  let best = null;
+  let bestScore = Infinity;
+  for (const [key, node] of state.moveMap) {
+    const [c, r] = key.split(',').map(Number);
+    let canAttack = false;
+    for (const other of state.units) {
+      if (!other.alive || other.side === unit.side) continue;
+      if (Math.abs(other.c - c) + Math.abs(other.r - r) <= unit.range) {
+        canAttack = true;
+        break;
+      }
+    }
+    const near = nearestEnemyDistance(state, unit.side, c, r);
+    const cover = state.grid[r][c].terrain === TERRAIN.COVER ? -3 : 0;
+    const score = (canAttack ? -100 : 0) + near * 10 + cover + node.cost * 0.1;
+    if (score < bestScore) {
+      bestScore = score;
+      best = { c, r };
+    }
+  }
+  return best ?? { c: unit.c, r: unit.r };
+}
+
+function autoAct(world) {
+  const state = world.state;
+  const unit = state.units.find((candidate) => candidate.id === state.activeUnitId);
+  if (!unit) return;
+  if (state.targets.allies.length > 0) {
+    const target = weakest(state, state.targets.allies);
+    if (target) {
+      world.activateAt(target.c, target.r);
+      return;
+    }
+  }
+  if (state.targets.enemies.length > 0) {
+    const target = weakest(state, state.targets.enemies);
+    if (target) {
+      world.activateAt(target.c, target.r);
+      return;
+    }
+  }
+  if (state.targets.deploy.length > 0) {
+    const spot = state.targets.deploy[0];
+    world.activateAt(spot.c, spot.r);
+    return;
+  }
+  world.wait();
+}
+
+function autoPlayerTurn(world) {
+  const state = world.state;
+  const unit = readyPlayerUnit(state);
+  if (!unit) return;
+  world.selectUnitById(unit.id);
+  if (state.phase !== PHASE_MOVE) return;
+  const destination = bestMove(state, unit);
+  world.activateAt(destination.c, destination.r);
+  stepUntil(world, (current) => current.phase === PHASE_ACT || current.phase === PHASE_OVER);
+  if (state.phase === PHASE_OVER) return;
+  autoAct(world);
+  stepUntil(world, (current) => current.phase === PHASE_SELECT || current.phase === PHASE_OVER);
+}
+
+function autoBattle(world, actions) {
+  let taken = 0;
+  for (let step = 0; step < MAX_STEPS && taken < actions && !world.state.outcome; step += 1) {
+    if (world.state.phase === PHASE_SELECT) {
+      autoPlayerTurn(world);
+      taken += 1;
+    } else {
+      world.update(STEP);
+    }
+  }
+}
+
+function settleToSelect(world) {
+  for (let step = 0; step < MAX_STEPS; step += 1) {
+    if (world.state.outcome || world.state.phase === PHASE_SELECT) return;
+    world.update(STEP);
+  }
+}
+
 /**
- * Set `world` to the named scene (start, play or end; any other name is start) and return the
- * screen to draw over it and the best score to show.
+ * Set `world` to the named scene (start, play, end or victory; any other name is start) and return
+ * the screen to draw.
  */
 export function stageShot(name, world) {
-  world.reset();
-  if (name !== 'play' && name !== 'end') {
-    for (let index = 0; index < START_SECONDS / STEP; index += 1) world.step(STEP, 0, true);
-    return { screen: SCREEN_TITLE, best: 0 };
+  if (name !== 'play' && name !== 'end' && name !== 'victory') {
+    world.reset();
+    return { screen: SCREEN_TITLE };
   }
-  const limit = name === 'end' ? END_LIMIT_SECONDS : PLAY_SECONDS;
-  const horizon = name === 'end' ? HORIZON_END : HORIZON_PLAY;
-  for (let index = 0; index < limit / STEP; index += 1) {
-    if (world.step(STEP, autopilot(world.state, horizon), false) & EVENT_OVER) break;
+
+  if (name === 'play') {
+    world.start();
+    autoBattle(world, PLAY_ACTIONS);
+    if (world.state.outcome) {
+      world.start();
+      autoBattle(world, SAFE_ACTIONS);
+    }
+    settleToSelect(world);
+    if (!world.state.outcome) {
+      const unit = readyPlayerUnit(world.state);
+      if (unit) world.selectUnitById(unit.id);
+    }
+    return { screen: SCREEN_PLAY };
   }
-  const over = world.state.lives === 0;
-  return { screen: over ? SCREEN_OVER : SCREEN_PLAY, best: world.state.score };
+
+  world.start();
+  autoBattle(world, FINISH_ACTIONS);
+  if (world.state.outcome) {
+    world.start();
+    autoBattle(world, SAFE_ACTIONS);
+  }
+  world.forceOutcome(name === 'victory' ? OUTCOME_VICTORY : OUTCOME_DEFEAT);
+  return { screen: SCREEN_PLAY };
 }
